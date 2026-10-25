@@ -80,9 +80,9 @@ wvol reads `@define-color` lines from its colours file, the same lines a GTK or 
 | `line` | The track's edge |
 | `dim` | The track's fill while muted |
 | `text` | The knob and the 100% mark |
-| `accent` | The frame, label and fill |
-| `accent2` | The same above 100% |
-| `urgent` | The same while muted |
+| `accent` | The border, which never changes, and the label, fill and knob's edge |
+| `accent2` | The label, fill and knob's edge above 100% |
+| `urgent` | The label and knob's edge while muted |
 
 Colours the file leaves out keep their defaults.
 

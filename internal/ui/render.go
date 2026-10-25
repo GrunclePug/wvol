@@ -36,26 +36,31 @@ func (c Canvas) device(r image.Rectangle) image.Rectangle {
 	return r.Intersect(image.Rect(0, 0, c.W, c.H))
 }
 
+// Border is the card's border width, in surface pixels.
+const Border = 1
+
 // Draw paints the card for m at l. The rest of the buffer is left alone.
+// The border is always the accent, like a focused window's in a tiling
+// window manager; the label, fill and knob show boost and mute.
 func (c Canvas) Draw(l Layout, m Model, col Colors) {
-	frame, label, fill := col.Accent, col.Accent, col.Accent
+	mark, fill := col.Accent, col.Accent
 	switch {
 	case m.Muted:
-		frame, label, fill = col.Urgent, col.Urgent, col.Dim
+		mark, fill = col.Urgent, col.Dim
 	case m.Boosted():
-		frame, label, fill = col.Accent2, col.Accent2, col.Accent2
+		mark, fill = col.Accent2, col.Accent2
 	}
 
 	c.Clear(l.Card)
-	c.roundRect(l.Card, 8, frame)
-	c.roundRect(l.Card.Inset(2), 6, col.Base)
+	c.roundRect(l.Card, 8, col.Accent)
+	c.roundRect(l.Card.Inset(Border), 8-Border, col.Base)
 
 	text := "MUTE"
 	if !m.Muted {
 		text = strconv.Itoa(m.Value)
 	}
 	x := l.Label.Min.X + (l.Label.Dx()-textWidth(text))/2
-	c.text(text, x, l.Label.Min.Y, label)
+	c.text(text, x, l.Label.Min.Y, mark)
 
 	// The trough runs past the knob's centre at both ends by half a knob,
 	// so the knob never sticks out of it.
@@ -72,7 +77,7 @@ func (c Canvas) Draw(l Layout, m Model, col Colors) {
 	}
 
 	knob := image.Rect(0, 0, knobSize, knobSize).Add(image.Pt(l.Track.Min.X+trackW/2-knobSize/2, ky-knobSize/2))
-	c.roundRect(knob, 4, frame)
+	c.roundRect(knob, 4, mark)
 	c.roundRect(knob.Inset(1), 3, col.Text)
 }
 

@@ -86,13 +86,14 @@ func TestTrack(t *testing.T) {
 }
 
 // Draw paints inside the card only, opaque at its middle, and leaves its
-// rounded corners partly see-through.
+// rounded corners partly see-through. A boosted card keeps the accent
+// border.
 func TestDraw(t *testing.T) {
 	for _, scale := range []int{1, 2} {
 		w, h := 300*scale, 300*scale
 		c := Canvas{Pix: make([]byte, w*h*4), Stride: w * 4, W: w, H: h, Scale: scale}
 		l := Place(150, 10, 300, 300)
-		c.Draw(l, Model{Max: 150, Step: 5, Value: 120}, Colors{Base: 0x112233, Accent2: 0xff0000})
+		c.Draw(l, Model{Max: 150, Step: 5, Value: 120}, Colors{Base: 0x112233, Accent: 0x000044, Accent2: 0xff0000})
 		alpha := func(x, y int) byte { return c.Pix[(y*scale)*c.Stride+(x*scale)*4+3] }
 		for y := range 300 {
 			for x := range 300 {
@@ -107,11 +108,18 @@ func TestDraw(t *testing.T) {
 		if a := alpha(l.Card.Min.X, l.Card.Min.Y); a == 255 {
 			t.Errorf("scale %d: corner not rounded", scale)
 		}
-		// The frame of a boosted card is accent2 (B, G, R in memory).
-		i := (l.Card.Min.Y + CardH/2) * scale * c.Stride
-		i += l.Card.Min.X * scale * 4
-		if p := c.Pix[i : i+4]; p[2] != 0xff || p[0] != 0 {
-			t.Errorf("scale %d: frame pixel %v, want accent2", scale, p)
+		// The border is the accent whatever the state, Border wide, with the
+		// card's base inside it (B, G, R in memory).
+		px := func(x, y int) []byte {
+			i := y*scale*c.Stride + x*scale*4
+			return c.Pix[i : i+4]
+		}
+		mid := l.Card.Min.Y + CardH/2
+		if p := px(l.Card.Min.X, mid); p[0] != 0x44 || p[2] != 0 {
+			t.Errorf("scale %d: border pixel %v, want accent", scale, p)
+		}
+		if p := px(l.Card.Min.X+Border, mid); p[0] != 0x33 || p[2] != 0x11 {
+			t.Errorf("scale %d: pixel inside the border %v, want base", scale, p)
 		}
 	}
 }
