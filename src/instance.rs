@@ -27,8 +27,10 @@ pub struct InstanceLock {
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        // Explicitly unlock before closing so the flock drops immediately even
-        // if another thread briefly inherited the fd between fork and exec.
+        // Clear the PID before unlocking so a concurrent launcher in the window
+        // between flock acquisition and writing its PID cannot read a stale PID,
+        // and unlock explicitly so the flock drops even across a sibling fork/exec.
+        let _ = self.file.set_len(0);
         let _ = self.file.unlock();
     }
 }

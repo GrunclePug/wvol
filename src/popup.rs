@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use calloop::signals::Signals;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopHandle};
+use calloop::{Dispatcher, EventLoop, LoopHandle};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -28,7 +28,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
-use crate::ui::{self, CARD_W, Canvas, Colors, Layout, Model, Rect, ScrollAccumulator};
+use crate::ui::{self, CARD_W, Canvas, Colors, LabelFont, Layout, Model, Rect, ScrollAccumulator};
 use crate::volume;
 
 /// How long to wait for pointer entry before opening at the top right instead
@@ -45,8 +45,22 @@ pub struct Options<F> {
     pub on_change: F,
 }
 
-/// Runs the Wayland layer-shell slider overlay until closed or signalled.
-pub fn run<F>(options: Options<F>, signals: Signals) -> Result<()>
+/// Runs the Wayland layer-shell slider overlay until closed or signalled,
+/// returning `signals` intact so the caller can keep `SIGINT`/`SIGTERM` masked
+/// while flushing pending audio changes.
+pub fn run<F>(options: Options<F>, signals: Signals) -> (Result<()>, Signals)
+where
+    F: FnMut(volume::State) + 'static,
+{
+    let mut signals = Some(signals);
+    let res = run_inner(options, &mut signals);
+    (
+        res,
+        signals.expect("signals are always reclaimed before run returns"),
+    )
+}
+
+fn run_inner<F>(options: Options<F>, signals_slot: &mut Option<Signals>) -> Result<()>
 where
     F: FnMut(volume::State) + 'static,
 {
@@ -82,19 +96,29 @@ where
         .insert(loop_handle.clone())
         .map_err(|err| anyhow::anyhow!("register Wayland source: {err}"))?;
 
-    loop_handle
-        .insert_source(signals, |_signal, _, state| {
-            state.ctrl.exit = true;
-        })
-        .map_err(|err| anyhow::anyhow!("register signal source: {err}"))?;
+    let sig_src = signals_slot
+        .take()
+        .expect("signals_slot populated by run()");
+    let sig_dispatcher = Dispatcher::new(sig_src, |_signal, _, state: &mut PopupState| {
+        state.ctrl.exit = true;
+    });
+    let sig_token = match loop_handle.register_dispatcher(sig_dispatcher.clone()) {
+        Ok(token) => token,
+        Err(err) => {
+            *signals_slot = Some(sig_dispatcher.into_source_inner());
+            bail!("register signal source: {err}");
+        }
+    };
 
-    loop_handle
-        .insert_source(Timer::from_duration(PLACE_WAIT), |_, _, state| {
-            let outcome = state.ctrl.fallback_timeout();
-            state.apply_outcome(outcome);
-            TimeoutAction::Drop
-        })
-        .map_err(|err| anyhow::anyhow!("register fallback timer: {err}"))?;
+    if let Err(err) = loop_handle.insert_source(Timer::from_duration(PLACE_WAIT), |_, _, state| {
+        let outcome = state.ctrl.fallback_timeout();
+        state.apply_outcome(outcome);
+        TimeoutAction::Drop
+    }) {
+        loop_handle.remove(sig_token);
+        *signals_slot = Some(sig_dispatcher.into_source_inner());
+        bail!("register fallback timer: {err}");
+    }
 
     let mut state = PopupState {
         registry_state: RegistryState::new(&globals),
@@ -102,7 +126,7 @@ where
         output_state,
         seat_state,
         shm_state,
-        loop_handle,
+        loop_handle: loop_handle.clone(),
         qh,
 
         layer,
@@ -112,14 +136,15 @@ where
         scale: 1,
         frame_pending: false,
         dirty: false,
+        full_damage: true,
 
         ctrl: Controller::new(options.model),
         colors: options.colors,
+        font: LabelFont::load(),
         on_change: Box::new(options.on_change),
 
         keyboard: None,
         keyboard_seat: None,
-        keyboard_uses_compositor_repeat: false,
 
         themed_pointer: None,
         pointer_seat: None,
@@ -127,10 +152,15 @@ where
         fatal_error: None,
     };
 
+    let mut dispatch_err = None;
     while !state.ctrl.exit {
-        event_loop
+        if let Err(err) = event_loop
             .dispatch(None, &mut state)
-            .context("dispatch event loop")?;
+            .context("dispatch event loop")
+        {
+            dispatch_err = Some(err);
+            break;
+        }
     }
 
     let fatal = state.fatal_error.take();
@@ -138,6 +168,12 @@ where
     drop(state);
     let _ = conn.flush();
 
+    loop_handle.remove(sig_token);
+    *signals_slot = Some(sig_dispatcher.into_source_inner());
+
+    if let Some(err) = dispatch_err {
+        return Err(err);
+    }
     match fatal {
         Some(err) => Err(err),
         None => Ok(()),
@@ -248,6 +284,10 @@ impl Controller {
         } else {
             Outcome::default()
         }
+    }
+
+    fn pointer_leave(&mut self) {
+        self.dragging = false;
     }
 
     fn pointer_motion(&mut self, px: i32, py: i32) -> Outcome {
@@ -401,14 +441,15 @@ struct PopupState {
     scale: i32,
     frame_pending: bool,
     dirty: bool,
+    full_damage: bool,
 
     ctrl: Controller,
     colors: Colors,
+    font: LabelFont,
     on_change: Box<dyn FnMut(volume::State)>,
 
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_seat: Option<wl_seat::WlSeat>,
-    keyboard_uses_compositor_repeat: bool,
 
     themed_pointer: Option<ThemedPointer>,
     pointer_seat: Option<wl_seat::WlSeat>,
@@ -419,6 +460,7 @@ struct PopupState {
 impl PopupState {
     fn resize_buffers(&mut self) {
         self.buffers.clear();
+        self.full_damage = true;
         self.dirty = true;
     }
 
@@ -455,7 +497,12 @@ impl PopupState {
     }
 
     fn draw_inner(&mut self) -> Result<()> {
-        let k = self.scale.max(1);
+        let wl_surface_version = self.layer.wl_surface().version();
+        let k = if wl_surface_version >= 3 {
+            self.scale.max(1)
+        } else {
+            1
+        };
         let bw = self
             .ctrl
             .w
@@ -519,7 +566,7 @@ impl PopupState {
                 canvas.clear(fb.drawn);
             }
             if self.ctrl.placed {
-                canvas.draw(self.ctrl.layout, self.ctrl.model, self.colors);
+                canvas.draw(self.ctrl.layout, self.ctrl.model, self.colors, &self.font);
                 fb.drawn = self.ctrl.layout.card;
                 damage = damage.union(fb.drawn);
             } else {
@@ -528,21 +575,22 @@ impl PopupState {
         }
 
         let wl_surface = self.layer.wl_surface();
-        if wl_surface.version() >= 3 {
+        if wl_surface_version >= 3 {
             wl_surface.set_buffer_scale(k);
         }
         fb.buffer
             .attach_to(wl_surface)
             .context("attach wl_shm buffer")?;
 
-        if damage.is_empty() {
-            // The initial transparent frame maps the surface so the pointer can enter.
-            if wl_surface.version() >= 4 {
+        if self.full_damage || damage.is_empty() {
+            // Initial frame or post-resize/scale change: damage the full buffer.
+            if wl_surface_version >= 4 {
                 wl_surface.damage_buffer(0, 0, bw, bh);
             } else {
                 wl_surface.damage(0, 0, self.ctrl.w, self.ctrl.h);
             }
-        } else if wl_surface.version() >= 4 {
+            self.full_damage = false;
+        } else if wl_surface_version >= 4 {
             wl_surface.damage_buffer(
                 damage.min_x * k,
                 damage.min_y * k,
@@ -558,6 +606,24 @@ impl PopupState {
         self.dirty = false;
         self.layer.commit();
         Ok(())
+    }
+
+    fn release_keyboard(&mut self) {
+        if let Some(kbd) = self.keyboard.take()
+            && kbd.version() >= 3
+        {
+            kbd.release();
+        }
+        self.keyboard_seat = None;
+        self.ctrl.modifiers = Modifiers::default();
+    }
+
+    fn release_pointer(&mut self) {
+        // ThemedPointer::drop destroys cursor shape device, releases wl_pointer
+        // when version >= 3, and destroys the cursor surface in order.
+        self.themed_pointer = None;
+        self.pointer_seat = None;
+        self.ctrl.dragging = false;
     }
 }
 
@@ -726,26 +792,22 @@ impl SeatHandler for PopupState {
         capability: Capability,
     ) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
-            let uses_compositor_repeat = seat.version() >= 10;
-            let res = if uses_compositor_repeat {
-                self.seat_state.get_keyboard(qh, &seat, None)
-            } else {
-                self.seat_state.get_keyboard_with_repeat(
-                    qh,
-                    &seat,
-                    None,
-                    self.loop_handle.clone(),
-                    Box::new(|state, _kbd, event| {
-                        let outcome = state.ctrl.key(event.keysym, true);
-                        state.apply_outcome(outcome);
-                    }),
-                )
-            };
-            match res {
+            // SCTK disables its client-side repeat timer automatically when the
+            // compositor sends repeat_info with rate == 0 (including wl_seat v10
+            // compositors that send server-generated KeyState::Repeated events).
+            match self.seat_state.get_keyboard_with_repeat(
+                qh,
+                &seat,
+                None,
+                self.loop_handle.clone(),
+                Box::new(|state, _kbd, event| {
+                    let outcome = state.ctrl.key(event.keysym, true);
+                    state.apply_outcome(outcome);
+                }),
+            ) {
                 Ok(kbd) => {
                     self.keyboard = Some(kbd);
                     self.keyboard_seat = Some(seat.clone());
-                    self.keyboard_uses_compositor_repeat = uses_compositor_repeat;
                 }
                 Err(err) => log::warn!("failed to create keyboard: {err}"),
             }
@@ -777,35 +839,19 @@ impl SeatHandler for PopupState {
         capability: Capability,
     ) {
         if capability == Capability::Keyboard && self.keyboard_seat.as_ref() == Some(&seat) {
-            if let Some(kbd) = self.keyboard.take() {
-                kbd.release();
-            }
-            self.keyboard_seat = None;
-            self.keyboard_uses_compositor_repeat = false;
+            self.release_keyboard();
         }
         if capability == Capability::Pointer && self.pointer_seat.as_ref() == Some(&seat) {
-            if let Some(ptr) = self.themed_pointer.take() {
-                ptr.pointer().release();
-            }
-            self.pointer_seat = None;
-            self.ctrl.dragging = false;
+            self.release_pointer();
         }
     }
 
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         if self.keyboard_seat.as_ref() == Some(&seat) {
-            if let Some(kbd) = self.keyboard.take() {
-                kbd.release();
-            }
-            self.keyboard_seat = None;
-            self.keyboard_uses_compositor_repeat = false;
+            self.release_keyboard();
         }
         if self.pointer_seat.as_ref() == Some(&seat) {
-            if let Some(ptr) = self.themed_pointer.take() {
-                ptr.pointer().release();
-            }
-            self.pointer_seat = None;
-            self.ctrl.dragging = false;
+            self.release_pointer();
         }
     }
 }
@@ -831,6 +877,7 @@ impl KeyboardHandler for PopupState {
         _surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
+        self.ctrl.modifiers = Modifiers::default();
     }
 
     fn press_key(
@@ -853,10 +900,8 @@ impl KeyboardHandler for PopupState {
         _serial: u32,
         event: KeyEvent,
     ) {
-        if self.keyboard_uses_compositor_repeat {
-            let outcome = self.ctrl.key(event.keysym, true);
-            self.apply_outcome(outcome);
-        }
+        let outcome = self.ctrl.key(event.keysym, true);
+        self.apply_outcome(outcome);
     }
 
     fn release_key(
@@ -906,7 +951,10 @@ impl PointerHandler for PopupState {
                     }
                     self.ctrl.pointer_enter(px, py)
                 }
-                PointerEventKind::Leave { .. } => Outcome::default(),
+                PointerEventKind::Leave { .. } => {
+                    self.ctrl.pointer_leave();
+                    Outcome::default()
+                }
                 PointerEventKind::Motion { .. } => self.ctrl.pointer_motion(px, py),
                 PointerEventKind::Press { button, .. } => self.ctrl.pointer_press(px, py, button),
                 PointerEventKind::Release { button, .. } => {
@@ -1087,6 +1135,12 @@ mod tests {
             !c.pointer_motion(mid_x, c.layout.y_for(20, 150))
                 .model_changed
         );
+
+        // Leave clears any active drag cleanly.
+        assert!(c.pointer_press(mid_x, y_98, BTN_LEFT).model_changed);
+        assert!(c.dragging);
+        c.pointer_leave();
+        assert!(!c.dragging);
 
         // Right-clicking outside does not close; left-clicking outside closes.
         c.pointer_press(10, 10, BTN_RIGHT);

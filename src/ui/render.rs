@@ -1,4 +1,4 @@
-use super::font::layout_text;
+use super::font::LabelFont;
 use super::layout::{KNOB_SIZE, Layout, Rect, TRACK_W};
 use super::model::Model;
 
@@ -62,7 +62,7 @@ impl Canvas<'_> {
     ///
     /// The 1-pixel border is always `col.accent` in every state; the label,
     /// track fill, and knob outline reflect normal, boosted, and muted states.
-    pub fn draw(&mut self, l: Layout, m: Model, col: Colors) {
+    pub fn draw(&mut self, l: Layout, m: Model, col: Colors, font: &LabelFont) {
         let (mark, fill) = if m.muted {
             (col.urgent, col.dim)
         } else if m.is_boosted() {
@@ -82,7 +82,7 @@ impl Canvas<'_> {
             label_text = m.value.to_string();
             &label_text
         };
-        self.draw_centered_text(text, l.label, l.card.inset(BORDER), mark);
+        self.draw_centered_text(text, l.label, l.card.inset(BORDER), mark, font);
 
         // The trough extends past the knob's centre at both ends by half a knob,
         // so the knob never protrudes past it.
@@ -120,13 +120,20 @@ impl Canvas<'_> {
 
     /// Rasterizes `s` centred horizontally and vertically within `target`
     /// (in surface pixels), clipped to `clip`.
-    fn draw_centered_text(&mut self, s: &str, target: Rect, clip: Rect, rgb: u32) {
+    fn draw_centered_text(
+        &mut self,
+        s: &str,
+        target: Rect,
+        clip: Rect,
+        rgb: u32,
+        font: &LabelFont,
+    ) {
         let clip_dev = self.device(clip);
         if clip_dev.is_empty() {
             return;
         }
         let target_dev = self.device(target);
-        let laid = layout_text(s, self.scale);
+        let laid = font.layout(s, self.scale);
         if laid.glyphs.is_empty() {
             return;
         }
@@ -235,8 +242,14 @@ mod tests {
         [pix[i], pix[i + 1], pix[i + 2], pix[i + 3]]
     }
 
+    fn bgra(rgb: u32) -> [u8; 4] {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        [b, g, r, 0xff]
+    }
+
     #[test]
     fn draw_respects_bounds_rounding_and_accent_border_in_every_state() {
+        let font = LabelFont::load();
         let col = Colors {
             base: 0x112233,
             shade: 0x101820,
@@ -254,9 +267,10 @@ mod tests {
                 Model {
                     max: 150,
                     step: 5,
-                    value: 60,
+                    value: 100,
                     muted: false,
                 },
+                col.accent,
             ),
             (
                 "boosted",
@@ -266,6 +280,7 @@ mod tests {
                     value: 120,
                     muted: false,
                 },
+                col.accent2,
             ),
             (
                 "muted",
@@ -275,11 +290,12 @@ mod tests {
                     value: 60,
                     muted: true,
                 },
+                col.urgent,
             ),
         ];
 
         for scale in [1, 2] {
-            for (name, model) in states {
+            for (name, model, mark) in states {
                 let w = 300 * scale;
                 let h = 300 * scale;
                 let stride = usize::try_from(w * 4).expect("stride fits usize");
@@ -294,7 +310,7 @@ mod tests {
                         h,
                         scale,
                     };
-                    c.draw(l, model, col);
+                    c.draw(l, model, col, &font);
                 }
 
                 // Nothing drawn outside l.card.
@@ -333,31 +349,44 @@ mod tests {
                 let border_px = pixel(&pix, stride, scale, l.card.min_x, mid);
                 assert_eq!(
                     border_px,
-                    [0x44, 0x00, 0x00, 0xff],
+                    bgra(col.accent),
                     "scale {scale} {name}: border pixel must be accent"
                 );
                 let inside_px = pixel(&pix, stride, scale, l.card.min_x + BORDER, mid);
                 assert_eq!(
                     inside_px,
-                    [0x33, 0x22, 0x11, 0xff],
+                    bgra(col.base),
                     "scale {scale} {name}: pixel inside border must be base"
                 );
 
-                // Label region must actually contain rendered text pixels (different from base).
+                // Label must have crisp full-coverage ink at the exact mark colour
+                // (not only dim partial-coverage pixels).
+                let want_mark = bgra(mark);
+                let base_bgra = bgra(col.base);
                 let mut label_ink = 0usize;
+                let mut exact_mark = 0usize;
                 for y in (l.label.min_y * scale)..(l.label.max_y * scale) {
                     for x in ((l.label.min_x + BORDER) * scale)..((l.label.max_x - BORDER) * scale)
                     {
                         let i =
                             usize::try_from(y).unwrap() * stride + usize::try_from(x).unwrap() * 4;
-                        if pix[i..i + 3] != [0x33, 0x22, 0x11] {
+                        let px = [pix[i], pix[i + 1], pix[i + 2], pix[i + 3]];
+                        if px != base_bgra {
                             label_ink += 1;
+                        }
+                        if px == want_mark {
+                            exact_mark += 1;
                         }
                     }
                 }
                 assert!(
-                    label_ink > 10,
+                    label_ink > 20,
                     "scale {scale} {name}: expected visible label glyphs, found only {label_ink} ink pixels"
+                );
+                let min_exact = usize::try_from(15 * scale * scale).unwrap();
+                assert!(
+                    exact_mark >= min_exact,
+                    "scale {scale} {name}: label too soft — only {exact_mark} pixels hit full mark colour (want >= {min_exact})"
                 );
             }
         }

@@ -22,30 +22,52 @@ pub struct Model {
 
 impl Model {
     /// Keeps `v` within `0..=self.max`, snapping values within [`SNAP`] of 100%
-    /// when boost is enabled (`max > 100`).
+    /// when boost is enabled (`max > 100`), while always letting the upper
+    /// endpoint reach `self.max` (even when `max` is `101..=104`).
     pub fn clamp(&self, v: i32) -> i32 {
         let v = v.clamp(0, self.max);
-        if self.max > 100 && (100 - SNAP..=100 + SNAP).contains(&v) {
+        if self.max > 100 && v < self.max && (100 - SNAP..=100 + SNAP).contains(&v) {
             return 100;
         }
         v
     }
 
-    /// Sets the volume, unmuting, and reports whether the state changed.
+    /// Sets the volume (applying 100% snap), unmuting, and reports whether
+    /// anything changed.
     pub fn set(&mut self, v: i32) -> bool {
-        let v = self.clamp(v);
-        if v == self.value && !self.muted {
-            return false;
-        }
-        self.value = v;
-        self.muted = false;
-        true
+        self.apply_value(self.clamp(v))
     }
 
     /// Changes the volume by `steps` increments of `self.step`, unmuting.
+    ///
+    /// Snapping to 100% is direction-aware: moving toward 100% into the snap
+    /// zone lands on 100%, while stepping away from 100% never snaps back
+    /// even when `self.step <= SNAP`.
     pub fn nudge(&mut self, steps: i32) -> bool {
-        let delta = steps.saturating_mul(self.step);
-        self.set(self.value.saturating_add(delta))
+        let raw = self
+            .value
+            .saturating_add(steps.saturating_mul(self.step))
+            .clamp(0, self.max);
+        let approaching_100 = (steps > 0 && self.value < 100) || (steps < 0 && self.value > 100);
+        let target = if approaching_100
+            && self.max > 100
+            && raw < self.max
+            && (100 - SNAP..=100 + SNAP).contains(&raw)
+        {
+            100
+        } else {
+            raw
+        };
+        self.apply_value(target)
+    }
+
+    fn apply_value(&mut self, target: i32) -> bool {
+        if target == self.value && !self.muted {
+            return false;
+        }
+        self.value = target;
+        self.muted = false;
+        true
     }
 
     /// Toggles the muted state.
@@ -78,7 +100,8 @@ impl ScrollAccumulator {
         let steps = if scroll.value120 != 0 {
             self.axis = 0.0;
             self.value120 = self.value120.saturating_add(scroll.value120);
-            let s = -self.value120 / VALUE120_NOTCH;
+            // Divide before negating so `i32::MIN` never overflows.
+            let s = -(self.value120 / VALUE120_NOTCH);
             self.value120 = self
                 .value120
                 .saturating_add(s.saturating_mul(VALUE120_NOTCH));
@@ -91,7 +114,6 @@ impl ScrollAccumulator {
             self.value120 = 0;
             self.axis += scroll.absolute;
             let raw = (-self.axis / AXIS_NOTCH).trunc();
-            // Clamp to a bounded range before converting from f64 to i32.
             let clamped = raw.clamp(-10_000.0, 10_000.0);
             #[expect(
                 clippy::cast_possible_truncation,
@@ -149,6 +171,19 @@ mod tests {
             muted: false,
         };
         assert_eq!(no_boost.clamp(97), 97);
+
+        // Low boost ceilings (101..=104) must remain reachable at the upper end.
+        for max in 101..=104 {
+            let low_boost = Model {
+                max,
+                step: 1,
+                value: 100,
+                muted: false,
+            };
+            assert_eq!(low_boost.clamp(max), max, "max={max} must be reachable");
+            assert_eq!(low_boost.clamp(max + 10), max);
+            assert_eq!(low_boost.clamp(98), 100);
+        }
     }
 
     #[test]
@@ -176,6 +211,43 @@ mod tests {
             "setting the same volume while muted must unmute and report a change"
         );
         assert!(!m.muted);
+    }
+
+    #[test]
+    fn nudge_with_small_steps_never_traps_at_100() {
+        for step in 1..=4 {
+            let mut m = Model {
+                max: 150,
+                step,
+                value: 100,
+                muted: false,
+            };
+            assert!(m.nudge(1), "step={step}: nudge(1) from 100 must advance");
+            assert_eq!(m.value, 100 + step);
+            assert!(
+                m.nudge(1),
+                "step={step}: second nudge(1) must not snap back"
+            );
+            assert_eq!(m.value, 100 + 2 * step);
+
+            m.value = 100;
+            assert!(m.nudge(-1), "step={step}: nudge(-1) from 100 must decrease");
+            assert_eq!(m.value, 100 - step);
+            assert!(
+                m.nudge(-1),
+                "step={step}: second nudge(-1) must not snap back"
+            );
+            assert_eq!(m.value, 100 - 2 * step);
+
+            // Approaching 100 into the snap zone still snaps cleanly.
+            m.value = 100 - SNAP - step;
+            assert!(m.nudge(1));
+            assert_eq!(m.value, 100, "step={step}: approaching from below snaps");
+
+            m.value = 100 + SNAP + step;
+            assert!(m.nudge(-1));
+            assert_eq!(m.value, 100, "step={step}: approaching from above snaps");
+        }
     }
 
     #[test]
@@ -256,6 +328,16 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(s, -1);
+
+        // Extreme i32::MIN value120 must not overflow on negation.
+        let mut extreme = ScrollAccumulator::default();
+        assert_eq!(
+            extreme.push(AxisScroll {
+                value120: i32::MIN,
+                ..Default::default()
+            }),
+            -(i32::MIN / VALUE120_NOTCH)
+        );
     }
 
     #[test]

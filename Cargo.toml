@@ -18,7 +18,7 @@ ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }
 anyhow = "1.0.105"
 calloop = { version = "0.14.5", features = ["signals"] }
 clap = { version = "4.6.10", features = ["derive"] }
-env_logger = { version = "0.11.12", default-features = false, features = ["auto-color", "humantime"] }
+env_logger = { version = "0.11.12", default-features = false }
 log = "0.4.35"
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 smithay-client-toolkit = "0.21.1"
@@ -27,6 +27,8 @@ wayland-client = "0.31.15"
 [dev-dependencies]
 png = "0.18.1"
 tempfile = "3.27.0"
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 
 [profile.dev]
 debug = "line-tables-only"

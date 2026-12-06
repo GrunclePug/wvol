@@ -35,7 +35,7 @@ fn main() -> ExitCode {
     env_logger::init();
 
     if let Err(err) = run(Cli::parse()) {
-        log::error!("{err:#}");
+        eprintln!("wvol: {err:#}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -50,22 +50,30 @@ fn run(cli: Cli) -> Result<()> {
         instance::AcquireOutcome::StoppedExisting => return Ok(()),
     };
 
-    // Mask SIGINT/SIGTERM before spawning any worker thread so the setter
-    // inherits the blocked mask and signalfd handles shutdown cleanly.
+    // Query initial volume before masking signals so a hung wpctl can still be
+    // interrupted or toggled closed.
+    let cur = volume::get()?;
+    let initial = volume::State {
+        value: cur.value.min(cli.max),
+        muted: cur.muted,
+    };
+
+    // Mask SIGINT/SIGTERM before spawning the setter thread so the worker
+    // inherits the blocked mask and signalfd handles shutdown cleanly. Keep the
+    // guard alive until after setter.close() finishes flushing the final change.
     let signals =
         Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("install signal handler")?;
 
-    let cur = volume::get()?;
-    let setter = volume::Setter::start(cur, cli.max)?;
+    let setter = volume::Setter::start(initial, cli.max)?;
     let setter_handle = setter.handle();
 
-    let run_res = popup::run(
+    let (run_res, _signals) = popup::run(
         popup::Options {
             model: ui::Model {
                 max: cli.max,
                 step: cli.step,
-                value: cur.value.min(cli.max),
-                muted: cur.muted,
+                value: initial.value,
+                muted: initial.muted,
             },
             colors,
             on_change: move |st| setter_handle.set(st),

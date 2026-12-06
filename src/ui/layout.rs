@@ -151,15 +151,19 @@ pub struct Layout {
 
 /// Places the card under the pointer at `(px, py)` on a `w x h` output, or
 /// above it when the pointer is in the lower half (such as a bottom bar),
-/// clamped to output bounds.
+/// clamped to output bounds (relaxing [`EDGE`] if the output is tight).
 pub fn place(px: i32, py: i32, w: i32, h: i32) -> Layout {
-    let x = (px - CARD_W / 2).min(w - CARD_W - EDGE).max(EDGE);
+    let edge_x = EDGE.min(((w - CARD_W) / 2).max(0));
+    let edge_y = EDGE.min(((h - CARD_H) / 2).max(0));
+    let x = (px - CARD_W / 2)
+        .min((w - CARD_W - edge_x).max(0))
+        .max(edge_x);
     let raw_y = if py > h / 2 {
         py - GAP - CARD_H
     } else {
         py + GAP
     };
-    let y = raw_y.min(h - CARD_H - EDGE).max(EDGE);
+    let y = raw_y.min((h - CARD_H - edge_y).max(0)).max(edge_y);
 
     let card = Rect::new(x, y, x + CARD_W, y + CARD_H);
     let label = Rect::new(
@@ -249,7 +253,23 @@ mod tests {
                 1080,
                 (500 - CARD_W / 2, 1070 - GAP - CARD_H),
             ),
-            ("tiny output never panics", 5, 5, 20, 20, (EDGE, EDGE)),
+            (
+                "tight output relaxes edge margin",
+                20,
+                10,
+                CARD_W + 2,
+                CARD_H + 2,
+                (1, 1),
+            ),
+            (
+                "exact card size fits at origin",
+                20,
+                10,
+                CARD_W,
+                CARD_H,
+                (0, 0),
+            ),
+            ("tiny output never panics", 5, 5, 20, 20, (0, 0)),
         ];
 
         for (name, px, py, w, h, (want_x, want_y)) in cases {
@@ -262,6 +282,13 @@ mod tests {
             );
             assert!(l.card.contains_rect(l.label), "{name}: label outside card");
             assert!(l.card.contains_rect(l.track), "{name}: track outside card");
+            if w >= CARD_W && h >= CARD_H {
+                assert!(
+                    Rect::new(0, 0, w, h).contains_rect(l.card),
+                    "{name}: card {:?} clipped outside {w}x{h}",
+                    l.card
+                );
+            }
         }
     }
 

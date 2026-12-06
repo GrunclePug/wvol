@@ -20,7 +20,7 @@ wvol shows a small vertical volume slider under the pointer, meant to be started
 
 ### Requirements
 
-* Rust 1.100 or newer, Make, and `pkg-config`, to build.
+* Rust 1.100 or newer, Make, `pkg-config`, and `libxkbcommon`, to build.
 * `libxkbcommon` at runtime (standard on Wayland desktops).
 * A Wayland compositor with `wlr-layer-shell`, such as river, sway or Hyprland.
 * WirePlumber's `wpctl`.
@@ -90,7 +90,7 @@ Colours the file leaves out keep their defaults.
 ## Development
 
 * `make run`: open the slider in the current Wayland session (`ARGS="--max 150"` to pass flags).
-* `make test`: run unit tests, doc tests, and headless Wayland integration checks.
+* `make test`: run unit tests and headless Wayland integration checks.
 * `make lint`: run clippy with `-D warnings`.
 * `make build`: build the stripped release binary at `target/release/wvol`.
 * `make clean`: remove Cargo build output.
@@ -101,7 +101,7 @@ Fork the repository and open a pull request.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The embedded Fira Mono font is licensed under the SIL Open Font License 1.1; see [assets/FiraMono-LICENSE](assets/FiraMono-LICENSE).
+MIT. See [LICENSE](LICENSE). The embedded Fira Sans font is licensed under the SIL Open Font License 1.1; see [assets/FiraSans-LICENSE](assets/FiraSans-LICENSE).
 
 ## Author
 

@@ -77,12 +77,22 @@ pub fn load(path: &Path) -> Result<Colors> {
     parse_reader(BufReader::new(file), path)
 }
 
-fn parse_reader<R: BufRead>(reader: R, path: &Path) -> Result<Colors> {
+fn parse_reader<R: BufRead>(mut reader: R, path: &Path) -> Result<Colors> {
     let mut colors = DEFAULT;
+    let mut raw = Vec::new();
+    let mut line_no = 0usize;
 
-    for (idx, line) in reader.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = line.with_context(|| format!("read {}", path.display()))?;
+    loop {
+        raw.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("@define-color") else {
             continue;
@@ -153,6 +163,13 @@ mod tests {
         assert_eq!(c.accent2, 0xabcdef);
         assert_eq!(c.accent, DEFAULT.accent);
         assert_eq!(c.urgent, DEFAULT.urgent);
+
+        // Non-UTF-8 bytes in comments are tolerated rather than failing startup.
+        let mut raw = b"/* \xff\xfe bad utf-8 comment */\n@define-color accent #112233;\n".to_vec();
+        raw.extend_from_slice(b"trailing \xff\n");
+        fs::write(&path, &raw).unwrap();
+        let c = load(&path).unwrap();
+        assert_eq!(c.accent, 0x112233);
 
         // Invalid colour name for a recognised key.
         fs::write(&path, "@define-color accent red;\n").unwrap();
