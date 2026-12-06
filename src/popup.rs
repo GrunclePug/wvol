@@ -800,8 +800,8 @@ impl SeatHandler for PopupState {
                 &seat,
                 None,
                 self.loop_handle.clone(),
-                Box::new(|state, _kbd, event| {
-                    if state.keyboard.is_none() {
+                Box::new(|state, kbd, event| {
+                    if state.keyboard.as_ref() != Some(kbd) {
                         return;
                     }
                     let outcome = state.ctrl.key(event.keysym, true);

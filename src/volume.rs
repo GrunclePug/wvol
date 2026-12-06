@@ -183,11 +183,13 @@ impl Drop for Setter {
 /// Runs `wpctl` for fields that differ between `cur` and `st`.
 ///
 /// Updating volume runs before unmuting so a muted sink never plays briefly at
-/// its previous level. When `st.muted` is true (which only comes from a pure
-/// mute toggle), `set-volume` is skipped so muting a sink that started above
-/// `--max` never alters its volume.
+/// its previous level. When `st.muted` is true and the only difference is that
+/// the slider clamped an above-`--max` starting volume to `max`, `set-volume`
+/// is skipped so muting never rewrites the sink's volume, while coalesced
+/// volume changes followed by mute are still applied.
 fn apply_with(cmd: &OsString, max: i32, cur: &mut State, st: State) -> Result<()> {
-    if !st.muted && st.value != cur.value {
+    let clamp_only = st.muted && st.value == cur.value.min(max);
+    if !clamp_only && st.value != cur.value {
         let limit = format!("{:.2}", f64::from(max) / 100.0);
         let level = format!("{:.2}", f64::from(st.value) / 100.0);
         run_wpctl(
@@ -229,11 +231,33 @@ fn run_wpctl(cmd: &OsString, args: &[&str], label: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::Duration;
 
     use tempfile::tempdir;
 
     use super::*;
+
+    /// Writes an executable shell script from a child process so the test
+    /// process never holds a writable fd across a concurrent `fork()`, avoiding
+    /// intermittent Linux `ETXTBSY` errors under parallel `cargo test`.
+    fn write_script(path: &Path, body: &str) {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     #[test]
     fn parse_valid_and_invalid_wpctl_output() {
@@ -299,8 +323,7 @@ mod tests {
         let fake_wpctl = dir.path().join("wpctl");
 
         let script = format!("#!/bin/sh\necho \"$*\" >> {:?}\n", log_path.as_os_str());
-        fs::write(&fake_wpctl, script).unwrap();
-        fs::set_permissions(&fake_wpctl, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake_wpctl, &script);
 
         let setter = Setter::start_with(
             fake_wpctl.into_os_string(),
@@ -334,8 +357,7 @@ mod tests {
     fn get_with_fake_wpctl() {
         let dir = tempdir().unwrap();
         let fake_wpctl = dir.path().join("wpctl");
-        fs::write(&fake_wpctl, "#!/bin/sh\necho 'Volume: 0.65 [MUTED]'\n").unwrap();
-        fs::set_permissions(&fake_wpctl, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake_wpctl, "#!/bin/sh\necho 'Volume: 0.65 [MUTED]'\n");
 
         let st = get_with(&fake_wpctl).unwrap();
         assert_eq!(
@@ -358,8 +380,7 @@ mod tests {
             "#!/bin/sh\necho \"$*\" >> {:?}\nsleep 0.04\n",
             log_path.as_os_str()
         );
-        fs::write(&fake_wpctl, script).unwrap();
-        fs::set_permissions(&fake_wpctl, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake_wpctl, &script);
 
         let setter = Setter::start_with(
             fake_wpctl.clone().into_os_string(),
@@ -393,8 +414,7 @@ mod tests {
 
         // Failing wpctl propagates an error from close().
         let failing_wpctl = dir.path().join("wpctl-fail");
-        fs::write(&failing_wpctl, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&failing_wpctl, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&failing_wpctl, "#!/bin/sh\necho 'boom' >&2\nexit 1\n");
 
         let failing = Setter::start_with(
             failing_wpctl.into_os_string(),
@@ -423,8 +443,7 @@ mod tests {
         let fake_wpctl = dir.path().join("wpctl");
 
         let script = format!("#!/bin/sh\necho \"$*\" >> {:?}\n", log_path.as_os_str());
-        fs::write(&fake_wpctl, script).unwrap();
-        fs::set_permissions(&fake_wpctl, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake_wpctl, &script);
 
         // Sink started unmuted at 200% with --max 150: muting must NOT rewrite volume.
         let setter = Setter::start_with(
@@ -474,5 +493,57 @@ mod tests {
                 "set-mute @DEFAULT_AUDIO_SINK@ 0",
             ]
         );
+    }
+
+    #[test]
+    fn setter_applies_volume_when_coalesced_with_mute() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("coalesce-mute.log");
+        let fake_wpctl = dir.path().join("wpctl");
+
+        // Sleep briefly so subsequent set-volume + mute coalesce while the first call runs.
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> {:?}\nsleep 0.04\n",
+            log_path.as_os_str()
+        );
+        write_script(&fake_wpctl, &script);
+
+        let setter = Setter::start_with(
+            fake_wpctl.into_os_string(),
+            State {
+                value: 50,
+                muted: false,
+            },
+            150,
+        )
+        .unwrap();
+        let h = setter.handle();
+        h.set(State {
+            value: 60,
+            muted: false,
+        });
+        thread::sleep(Duration::from_millis(10));
+        // Coalesce a volume change to 80% immediately followed by mute.
+        h.set(State {
+            value: 80,
+            muted: false,
+        });
+        h.set(State {
+            value: 80,
+            muted: true,
+        });
+        setter.close().unwrap();
+
+        let calls = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        let vol80 = lines
+            .iter()
+            .position(|&l| l == "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.80")
+            .expect("coalesced 0.80 volume change must not be dropped");
+        let mute1 = lines
+            .iter()
+            .position(|&l| l == "set-mute @DEFAULT_AUDIO_SINK@ 1")
+            .expect("mute must be applied");
+        assert!(vol80 < mute1, "expected 0.80 before mute; log:\n{calls}");
     }
 }

@@ -36,14 +36,27 @@ struct Cli {
 fn main() -> ExitCode {
     env_logger::init();
 
-    if let Err(err) = run(Cli::parse()) {
-        eprintln!("wvol: {err:#}");
-        return ExitCode::FAILURE;
+    let (res, signals) = run(Cli::parse());
+    let code = match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("wvol: {err:#}");
+            ExitCode::FAILURE
+        }
+    };
+    if let Some(signals) = signals {
+        drain_signals(signals);
     }
-    ExitCode::SUCCESS
+    code
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> (Result<()>, Option<Signals>) {
+    let mut signals_guard = None;
+    let res = run_inner(cli, &mut signals_guard);
+    (res, signals_guard)
+}
+
+fn run_inner(cli: Cli, signals_guard: &mut Option<Signals>) -> Result<()> {
     let colors = theme::load_default_or_explicit(cli.colors.as_deref())?;
 
     // Running wvol again while it is open (such as clicking the bar) closes it.
@@ -58,13 +71,20 @@ fn run(cli: Cli) -> Result<()> {
 
     // Mask SIGINT/SIGTERM before spawning the setter thread so the worker
     // inherits the blocked mask and signalfd handles shutdown cleanly. Keep the
-    // guard alive until after setter.close() and lock cleanup complete.
+    // guard alive until after setter.close(), lock cleanup, and error reporting.
     let signals =
         Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("install signal handler")?;
 
     // Pass the true sink state to Setter so unmuting from above --max always
-    // writes the clamped volume before unmuting (while muting skips set-volume).
-    let setter = volume::Setter::start(cur, cli.max)?;
+    // writes the clamped volume before unmuting (while pure mute skips set-volume).
+    let setter = match volume::Setter::start(cur, cli.max) {
+        Ok(setter) => setter,
+        Err(err) => {
+            drop(lock);
+            *signals_guard = Some(signals);
+            return Err(err);
+        }
+    };
     let setter_handle = setter.handle();
 
     let (run_res, signals) = popup::run(
@@ -81,11 +101,10 @@ fn run(cli: Cli) -> Result<()> {
         signals,
     );
     let close_res = setter.close();
-    // Release and clear the lock file before unmasking signals, and drain any
-    // late SIGINT/SIGTERM that arrived during shutdown so unmasking cannot kill
-    // the process before main exits cleanly.
+    // Release and clear the lock file before returning signals to main() so
+    // any error prints and lock cleanup completes while signals stay masked.
     drop(lock);
-    drain_signals(signals);
+    *signals_guard = Some(signals);
 
     match (run_res, close_res) {
         (Ok(()), Ok(())) => Ok(()),

@@ -60,7 +60,7 @@ fn acquire_at(path: &Path) -> Result<AcquireOutcome> {
     // Retry briefly when the lock is contended with an empty PID file: either
     // the holder just acquired the lock and has not flushed its PID yet, or it
     // just cleared the PID in Drop and is about to release the lock.
-    for attempt in 0..10 {
+    for attempt in 0..20 {
         match file.try_lock() {
             Ok(()) => {
                 file.set_len(0)
@@ -88,7 +88,7 @@ fn acquire_at(path: &Path) -> Result<AcquireOutcome> {
                         Err(err) => bail!("stop the running copy (pid {pid}): {err}"),
                     };
                 }
-                if attempt < 9 {
+                if attempt < 19 {
                     thread::sleep(Duration::from_millis(5));
                 }
             }

@@ -2,7 +2,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -130,14 +129,27 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Writes the fake `wpctl` via a child shell so the test process never holds a
+/// writable fd across a concurrent `fork()`, preventing Linux `ETXTBSY` races.
 fn write_fake_wpctl(bin_dir: &Path, output_line: &str, log_path: &Path) {
     let wpctl = bin_dir.join("wpctl");
     let script = format!(
         "#!/bin/sh\nif [ \"$1\" = \"get-volume\" ]; then\n  echo '{output_line}'\nelse\n  echo \"$*\" >> {:?}\nfi\n",
         log_path.as_os_str()
     );
-    fs::write(&wpctl, script).expect("write fake wpctl");
-    fs::set_permissions(&wpctl, fs::Permissions::from_mode(0o755)).expect("chmod fake wpctl");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&wpctl)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn sh to write fake wpctl");
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(script.as_bytes())
+        .expect("write fake wpctl script");
+    assert!(child.wait().expect("wait sh").success());
 }
 
 /// Starts an isolated headless `river` + `swm` session inside a short private `XDG_RUNTIME_DIR`.
