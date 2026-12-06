@@ -57,58 +57,57 @@ fn acquire_at(path: &Path) -> Result<AcquireOutcome> {
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
 
-    match file.try_lock() {
-        Ok(()) => {
-            file.set_len(0)
-                .with_context(|| format!("truncate {}", path.display()))?;
-            file.seek(SeekFrom::Start(0))
-                .with_context(|| format!("seek {}", path.display()))?;
-            writeln!(file, "{}", std::process::id())
-                .with_context(|| format!("write pid to {}", path.display()))?;
-            file.flush()
-                .with_context(|| format!("flush {}", path.display()))?;
-            Ok(AcquireOutcome::Acquired(InstanceLock { file }))
-        }
-        Err(TryLockError::WouldBlock) => {
-            let pid = read_pid_with_retry(&mut file, path)?;
-            if pid == std::process::id() {
-                bail!("{} is locked by the current process", path.display());
+    // Retry briefly when the lock is contended with an empty PID file: either
+    // the holder just acquired the lock and has not flushed its PID yet, or it
+    // just cleared the PID in Drop and is about to release the lock.
+    for attempt in 0..10 {
+        match file.try_lock() {
+            Ok(()) => {
+                file.set_len(0)
+                    .with_context(|| format!("truncate {}", path.display()))?;
+                file.seek(SeekFrom::Start(0))
+                    .with_context(|| format!("seek {}", path.display()))?;
+                writeln!(file, "{}", std::process::id())
+                    .with_context(|| format!("write pid to {}", path.display()))?;
+                file.flush()
+                    .with_context(|| format!("flush {}", path.display()))?;
+                return Ok(AcquireOutcome::Acquired(InstanceLock { file }));
             }
-            let raw_pid = i32::try_from(pid)
-                .ok()
-                .filter(|&p| p > 1)
-                .and_then(Pid::from_raw)
-                .with_context(|| format!("{} holds invalid pid {pid}", path.display()))?;
-            match kill_process(raw_pid, Signal::TERM) {
-                Ok(()) | Err(Errno::SRCH) => Ok(AcquireOutcome::StoppedExisting),
-                Err(err) => bail!("stop the running copy (pid {pid}): {err}"),
+            Err(TryLockError::WouldBlock) => {
+                if let Some(pid) = read_pid(&mut file, path)? {
+                    if pid == std::process::id() {
+                        bail!("{} is locked by the current process", path.display());
+                    }
+                    let raw_pid = i32::try_from(pid)
+                        .ok()
+                        .filter(|&p| p > 1)
+                        .and_then(Pid::from_raw)
+                        .with_context(|| format!("{} holds invalid pid {pid}", path.display()))?;
+                    return match kill_process(raw_pid, Signal::TERM) {
+                        Ok(()) | Err(Errno::SRCH) => Ok(AcquireOutcome::StoppedExisting),
+                        Err(err) => bail!("stop the running copy (pid {pid}): {err}"),
+                    };
+                }
+                if attempt < 9 {
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
-        }
-        Err(TryLockError::Error(err)) => {
-            bail!("lock {}: {err}", path.display())
+            Err(TryLockError::Error(err)) => {
+                bail!("lock {}: {err}", path.display());
+            }
         }
     }
+
+    bail!("{} is locked but holds no pid", path.display())
 }
 
-/// Reads the PID from a locked file, retrying briefly in case the holder just
-/// acquired the lock and has not flushed its PID yet.
-fn read_pid_with_retry(file: &mut File, path: &Path) -> Result<u32> {
-    for attempt in 0..10 {
-        file.seek(SeekFrom::Start(0))
-            .with_context(|| format!("seek {}", path.display()))?;
-        let mut buf = String::new();
-        file.read_to_string(&mut buf)
-            .with_context(|| format!("read {}", path.display()))?;
-        if let Ok(pid) = buf.trim().parse::<u32>()
-            && pid > 0
-        {
-            return Ok(pid);
-        }
-        if attempt < 9 {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-    bail!("{} is locked but holds no pid", path.display())
+fn read_pid(file: &mut File, path: &Path) -> Result<Option<u32>> {
+    file.seek(SeekFrom::Start(0))
+        .with_context(|| format!("seek {}", path.display()))?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(buf.trim().parse::<u32>().ok().filter(|&pid| pid > 0))
 }
 
 #[cfg(test)]
@@ -140,6 +139,33 @@ mod tests {
             acquire_at(&path).unwrap(),
             AcquireOutcome::Acquired(_)
         ));
+    }
+
+    #[test]
+    fn acquire_succeeds_if_holder_clears_pid_and_unlocks_mid_retry() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("release-race.lock");
+
+        // Simulate a holder that has already cleared its PID in Drop and unlocks
+        // shortly after a second launcher observes contention.
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let _ = holder.unlock();
+        });
+
+        let outcome = acquire_at(&path).unwrap();
+        releaser.join().unwrap();
+        assert!(matches!(outcome, AcquireOutcome::Acquired(_)));
     }
 
     #[test]

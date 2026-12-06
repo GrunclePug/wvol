@@ -183,9 +183,11 @@ impl Drop for Setter {
 /// Runs `wpctl` for fields that differ between `cur` and `st`.
 ///
 /// Updating volume runs before unmuting so a muted sink never plays briefly at
-/// its previous level.
+/// its previous level. When `st.muted` is true (which only comes from a pure
+/// mute toggle), `set-volume` is skipped so muting a sink that started above
+/// `--max` never alters its volume.
 fn apply_with(cmd: &OsString, max: i32, cur: &mut State, st: State) -> Result<()> {
-    if st.value != cur.value {
+    if !st.muted && st.value != cur.value {
         let limit = format!("{:.2}", f64::from(max) / 100.0);
         let level = format!("{:.2}", f64::from(st.value) / 100.0);
         run_wpctl(
@@ -411,6 +413,66 @@ mod tests {
         assert!(
             err.to_string().contains("boom"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn setter_above_max_skips_volume_on_mute_but_clamps_before_unmute() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("above-max.log");
+        let fake_wpctl = dir.path().join("wpctl");
+
+        let script = format!("#!/bin/sh\necho \"$*\" >> {:?}\n", log_path.as_os_str());
+        fs::write(&fake_wpctl, script).unwrap();
+        fs::set_permissions(&fake_wpctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Sink started unmuted at 200% with --max 150: muting must NOT rewrite volume.
+        let setter = Setter::start_with(
+            fake_wpctl.clone().into_os_string(),
+            State {
+                value: 200,
+                muted: false,
+            },
+            150,
+        )
+        .unwrap();
+        setter.handle().set(State {
+            value: 150,
+            muted: true,
+        });
+        setter.close().unwrap();
+
+        let calls = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec!["set-mute @DEFAULT_AUDIO_SINK@ 1"]
+        );
+
+        // Sink started muted at 200% with --max 150: selecting 150% / unmuting MUST
+        // write set-volume 1.50 before set-mute 0 so it never unmutes at 200%.
+        fs::write(&log_path, "").unwrap();
+        let setter = Setter::start_with(
+            fake_wpctl.into_os_string(),
+            State {
+                value: 200,
+                muted: true,
+            },
+            150,
+        )
+        .unwrap();
+        setter.handle().set(State {
+            value: 150,
+            muted: false,
+        });
+        setter.close().unwrap();
+
+        let calls = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec![
+                "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 1.50",
+                "set-mute @DEFAULT_AUDIO_SINK@ 0",
+            ]
         );
     }
 }

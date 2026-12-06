@@ -6,8 +6,10 @@ mod volume;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use calloop::EventLoop;
 use calloop::signals::{Signal, Signals};
 use clap::Parser;
 
@@ -45,7 +47,7 @@ fn run(cli: Cli) -> Result<()> {
     let colors = theme::load_default_or_explicit(cli.colors.as_deref())?;
 
     // Running wvol again while it is open (such as clicking the bar) closes it.
-    let _lock = match instance::acquire("wvol")? {
+    let lock = match instance::acquire("wvol")? {
         instance::AcquireOutcome::Acquired(lock) => lock,
         instance::AcquireOutcome::StoppedExisting => return Ok(()),
     };
@@ -53,27 +55,25 @@ fn run(cli: Cli) -> Result<()> {
     // Query initial volume before masking signals so a hung wpctl can still be
     // interrupted or toggled closed.
     let cur = volume::get()?;
-    let initial = volume::State {
-        value: cur.value.min(cli.max),
-        muted: cur.muted,
-    };
 
     // Mask SIGINT/SIGTERM before spawning the setter thread so the worker
     // inherits the blocked mask and signalfd handles shutdown cleanly. Keep the
-    // guard alive until after setter.close() finishes flushing the final change.
+    // guard alive until after setter.close() and lock cleanup complete.
     let signals =
         Signals::new(&[Signal::SIGINT, Signal::SIGTERM]).context("install signal handler")?;
 
-    let setter = volume::Setter::start(initial, cli.max)?;
+    // Pass the true sink state to Setter so unmuting from above --max always
+    // writes the clamped volume before unmuting (while muting skips set-volume).
+    let setter = volume::Setter::start(cur, cli.max)?;
     let setter_handle = setter.handle();
 
-    let (run_res, _signals) = popup::run(
+    let (run_res, signals) = popup::run(
         popup::Options {
             model: ui::Model {
                 max: cli.max,
                 step: cli.step,
-                value: initial.value,
-                muted: initial.muted,
+                value: cur.value.min(cli.max),
+                muted: cur.muted,
             },
             colors,
             on_change: move |st| setter_handle.set(st),
@@ -81,6 +81,11 @@ fn run(cli: Cli) -> Result<()> {
         signals,
     );
     let close_res = setter.close();
+    // Release and clear the lock file before unmasking signals, and drain any
+    // late SIGINT/SIGTERM that arrived during shutdown so unmasking cannot kill
+    // the process before main exits cleanly.
+    drop(lock);
+    drain_signals(signals);
 
     match (run_res, close_res) {
         (Ok(()), Ok(())) => Ok(()),
@@ -89,5 +94,13 @@ fn run(cli: Cli) -> Result<()> {
         (Err(run_err), Err(close_err)) => {
             Err(run_err.context(format!("setter close: {close_err:#}")))
         }
+    }
+}
+
+fn drain_signals(signals: Signals) {
+    if let Ok(mut el) = EventLoop::<()>::try_new()
+        && el.handle().insert_source(signals, |_, _, _| {}).is_ok()
+    {
+        let _ = el.dispatch(Some(Duration::ZERO), &mut ());
     }
 }

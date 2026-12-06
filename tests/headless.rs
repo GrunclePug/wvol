@@ -172,6 +172,7 @@ impl HeadlessRiver {
             .arg("-c")
             .arg(&swm_path)
             .env("XDG_RUNTIME_DIR", &runtime_path)
+            .env("XDG_CONFIG_HOME", &runtime_path)
             .env("WLR_BACKENDS", "headless")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
             .env("WLR_RENDERER", "pixman")
