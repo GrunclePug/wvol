@@ -161,6 +161,7 @@ impl Setter {
             .name("wvol-setter".into())
             .spawn(move || -> Result<()> {
                 let mut first_err: Option<anyhow::Error> = None;
+                let mut desired_volume: Option<i32> = None;
                 loop {
                     let next = {
                         let (lock, cvar) = &*worker_shared;
@@ -173,7 +174,7 @@ impl Setter {
                         }
                         std::mem::take(&mut guard.pending)
                     };
-                    if let Err(err) = apply_with(&cmd, max, &mut cur, next)
+                    if let Err(err) = apply_with(&cmd, max, &mut cur, &mut desired_volume, next)
                         && first_err.is_none()
                     {
                         first_err = Some(err);
@@ -224,14 +225,29 @@ impl Drop for Setter {
 
 /// Runs `wpctl` for fields requested by `update`.
 ///
+/// `desired_volume` persists an unapplied explicit volume across retries so a
+/// transient `set-volume` error never lets a subsequent unmute resume at a
+/// stale level.
+///
 /// - When unmuting (or staying unmuted), `set-volume` runs before `set-mute 0`
 ///   so a muted sink never plays at its old volume, and an above-`--max` sink
 ///   is clamped to `max` before unmuting; a `set-volume` error aborts unmute.
-/// - When muting, any explicitly queued `set-volume` is applied and `set-mute 1`
-///   still runs even if `set-volume` fails so audio is silenced promptly.
-fn apply_with(cmd: &OsString, max: i32, cur: &mut State, update: Update) -> Result<()> {
+/// - When muting, `set-mute 1` runs first so audio is silenced immediately even
+///   if a coalesced `set-volume` fails, and then any explicitly queued volume
+///   is still applied.
+fn apply_with(
+    cmd: &OsString,
+    max: i32,
+    cur: &mut State,
+    desired_volume: &mut Option<i32>,
+    update: Update,
+) -> Result<()> {
+    if let Some(v) = update.volume {
+        *desired_volume = Some(v);
+    }
+
     let target_muted = update.muted.unwrap_or(cur.muted);
-    let target_volume = match update.volume {
+    let target_volume = match *desired_volume {
         Some(v) => Some(v),
         None if !target_muted && cur.muted && cur.value > max => Some(max),
         None => None,
@@ -239,19 +255,24 @@ fn apply_with(cmd: &OsString, max: i32, cur: &mut State, update: Update) -> Resu
 
     if target_muted {
         let mut first_err = None;
-        if let Some(v) = target_volume
-            && v != cur.value
-        {
-            match set_volume(cmd, max, v) {
-                Ok(()) => cur.value = v,
-                Err(err) => first_err = Some(err),
-            }
-        }
         if !cur.muted {
             match set_mute(cmd, true) {
                 Ok(()) => cur.muted = true,
-                Err(err) if first_err.is_none() => first_err = Some(err),
-                Err(_) => {}
+                Err(err) => first_err = Some(err),
+            }
+        }
+        if let Some(v) = target_volume {
+            if v == cur.value {
+                *desired_volume = None;
+            } else {
+                match set_volume(cmd, max, v) {
+                    Ok(()) => {
+                        cur.value = v;
+                        *desired_volume = None;
+                    }
+                    Err(err) if first_err.is_none() => first_err = Some(err),
+                    Err(_) => {}
+                }
             }
         }
         match first_err {
@@ -259,11 +280,14 @@ fn apply_with(cmd: &OsString, max: i32, cur: &mut State, update: Update) -> Resu
             None => Ok(()),
         }
     } else {
-        if let Some(v) = target_volume
-            && v != cur.value
-        {
-            set_volume(cmd, max, v)?;
-            cur.value = v;
+        if let Some(v) = target_volume {
+            if v == cur.value {
+                *desired_volume = None;
+            } else {
+                set_volume(cmd, max, v)?;
+                cur.value = v;
+                *desired_volume = None;
+            }
         }
         if cur.muted {
             set_mute(cmd, false)?;
@@ -594,15 +618,14 @@ mod tests {
 
         let calls = fs::read_to_string(&log_path).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
-        let vol150 = lines
-            .iter()
-            .position(|&l| l == "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 1.50")
-            .expect("explicit 1.50 adjustment must not be dropped");
-        let mute1 = lines
-            .iter()
-            .position(|&l| l == "set-mute @DEFAULT_AUDIO_SINK@ 1")
-            .expect("mute must be applied");
-        assert!(vol150 < mute1, "expected 1.50 before mute; log:\n{calls}");
+        assert!(
+            lines.contains(&"set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 1.50"),
+            "explicit 1.50 adjustment must not be dropped; log:\n{calls}"
+        );
+        assert!(
+            lines.contains(&"set-mute @DEFAULT_AUDIO_SINK@ 1"),
+            "mute must be applied; log:\n{calls}"
+        );
     }
 
     #[test]
@@ -635,18 +658,17 @@ mod tests {
 
         let calls = fs::read_to_string(&log_path).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
-        let vol80 = lines
-            .iter()
-            .position(|&l| l == "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.80")
-            .expect("coalesced 0.80 volume change must not be dropped");
-        let mute1 = lines
-            .iter()
-            .position(|&l| l == "set-mute @DEFAULT_AUDIO_SINK@ 1")
-            .expect("mute must be applied");
-        assert!(vol80 < mute1, "expected 0.80 before mute; log:\n{calls}");
+        assert!(
+            lines.contains(&"set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.80"),
+            "coalesced 0.80 volume change must not be dropped; log:\n{calls}"
+        );
+        assert!(
+            lines.contains(&"set-mute @DEFAULT_AUDIO_SINK@ 1"),
+            "mute must be applied; log:\n{calls}"
+        );
 
         // If set-volume fails during a coalesced volume+mute update, set-mute 1
-        // must still run so audio is silenced while the error is still reported.
+        // runs first so audio is silenced while the error is still reported.
         let partial_fail = dir.path().join("wpctl-vol-fail");
         let fail_log = dir.path().join("vol-fail.log");
         let fail_script = format!(
@@ -659,10 +681,12 @@ mod tests {
             value: 50,
             muted: false,
         };
+        let mut desired = None;
         let err = apply_with(
             &partial_fail.into_os_string(),
             150,
             &mut cur,
+            &mut desired,
             Update {
                 volume: Some(80),
                 muted: Some(true),
@@ -674,12 +698,59 @@ mod tests {
             "unexpected: {err:#}"
         );
         assert!(cur.muted, "sink should be muted despite set-volume error");
+        assert_eq!(desired, Some(80), "unapplied volume should remain pending");
         let recorded = fs::read_to_string(&fail_log).unwrap();
         assert_eq!(
             recorded.lines().collect::<Vec<_>>(),
             vec![
-                "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.80",
                 "set-mute @DEFAULT_AUDIO_SINK@ 1",
+                "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.80",
+            ]
+        );
+    }
+
+    #[test]
+    fn setter_retries_failed_volume_before_later_unmute() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("retry-unmute.log");
+        let marker = dir.path().join("failed-once");
+        let fake_wpctl = dir.path().join("wpctl");
+
+        // Fail the first set-volume call only; succeed thereafter.
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> {:?}\nif [ \"$1\" = \"set-volume\" ] && [ ! -f {:?} ]; then\n  : > {:?}\n  echo 'transient failure' >&2\n  exit 1\nfi\n",
+            log_path.as_os_str(),
+            marker.as_os_str(),
+            marker.as_os_str()
+        );
+        write_script(&fake_wpctl, &script);
+        let cmd = fake_wpctl.into_os_string();
+
+        let mut cur = State {
+            value: 100,
+            muted: true,
+        };
+        let mut desired = None;
+
+        // Selecting 20% while muted fails set-volume and must NOT unmute.
+        assert!(apply_with(&cmd, 150, &mut cur, &mut desired, Update::set_volume(20)).is_err());
+        assert!(cur.muted);
+        assert_eq!(cur.value, 100);
+        assert_eq!(desired, Some(20));
+
+        // Subsequent pure mute toggle off must retry set-volume 0.20 before set-mute 0.
+        apply_with(&cmd, 150, &mut cur, &mut desired, Update::set_muted(false)).unwrap();
+        assert!(!cur.muted);
+        assert_eq!(cur.value, 20);
+        assert_eq!(desired, None);
+
+        let recorded = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.20",
+                "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.20",
+                "set-mute @DEFAULT_AUDIO_SINK@ 0",
             ]
         );
     }

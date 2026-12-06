@@ -18,6 +18,9 @@ pub struct Model {
     pub step: i32,
     pub value: i32,
     pub muted: bool,
+    /// True when the sink started above `max` and has not yet been written down
+    /// to `max`, so an explicit selection of `max` still emits an update.
+    pub above_max: bool,
 }
 
 impl Model {
@@ -62,11 +65,12 @@ impl Model {
     }
 
     fn apply_value(&mut self, target: i32) -> bool {
-        if target == self.value && !self.muted {
+        if target == self.value && !self.muted && !self.above_max {
             return false;
         }
         self.value = target;
         self.muted = false;
+        self.above_max = false;
         true
     }
 
@@ -148,6 +152,7 @@ mod tests {
             step: 5,
             value: 50,
             muted: false,
+            above_max: false,
         };
         let cases = [
             (-10, 0),
@@ -169,6 +174,7 @@ mod tests {
             step: 5,
             value: 50,
             muted: false,
+            above_max: false,
         };
         assert_eq!(no_boost.clamp(97), 97);
 
@@ -179,6 +185,7 @@ mod tests {
                 step: 1,
                 value: 100,
                 muted: false,
+                above_max: false,
             };
             assert_eq!(low_boost.clamp(max), max, "max={max} must be reachable");
             assert_eq!(low_boost.clamp(max + 10), max);
@@ -194,6 +201,7 @@ mod tests {
             step: 5,
             value: 92,
             muted: false,
+            above_max: false,
         };
         for want in [100, 105, 110] {
             assert!(m.nudge(1));
@@ -211,6 +219,19 @@ mod tests {
             "setting the same volume while muted must unmute and report a change"
         );
         assert!(!m.muted);
+
+        // When the sink started above --max, selecting max explicitly reports a
+        // change once so the sink gets clamped down to max.
+        let mut above = Model {
+            max: 150,
+            step: 5,
+            value: 150,
+            muted: false,
+            above_max: true,
+        };
+        assert!(above.set(150));
+        assert!(!above.above_max);
+        assert!(!above.set(150));
     }
 
     #[test]
@@ -221,6 +242,7 @@ mod tests {
                 step,
                 value: 100,
                 muted: false,
+                above_max: false,
             };
             assert!(m.nudge(1), "step={step}: nudge(1) from 100 must advance");
             assert_eq!(m.value, 100 + step);

@@ -94,6 +94,7 @@ fn run_inner(cli: Cli, signals_guard: &mut Option<Signals>) -> Result<()> {
                 step: cli.step,
                 value: cur.value.min(cli.max),
                 muted: cur.muted,
+                above_max: cur.value > cli.max,
             },
             colors,
             on_change: move |update| setter_handle.apply(update),

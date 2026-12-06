@@ -997,6 +997,7 @@ mod tests {
             step: 5,
             value: 50,
             muted: false,
+            above_max: false,
         }
     }
 
