@@ -90,10 +90,14 @@ Colours the file leaves out keep their defaults.
 ## Development
 
 * `make run`: open the slider in the current Wayland session (`ARGS="--max 150"` to pass flags).
-* `make test`: run unit tests and headless Wayland integration checks.
+* `make test`: run unit tests and headless Wayland integration checks with the locked dependencies.
+* `make fmt-check`: check formatting.
 * `make lint`: run clippy with `-D warnings`.
+* `make ci`: run the format check, lint, and tests.
 * `make build`: build the stripped release binary at `target/release/wvol`.
 * `make clean`: remove Cargo build output.
+
+The headless checks require `river`, `swm`, `grim`, and `cage` on `PATH`. Set `WVOL_ALLOW_SKIP_HEADLESS=1` to skip only the checks whose tools are missing.
 
 ## Contributing
 

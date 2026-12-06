@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -119,14 +120,27 @@ impl Drop for ChildGuard {
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            candidate.metadata().is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+}
+
+fn headless_tool(name: &str) -> Option<PathBuf> {
+    if let Some(path) = find_in_path(name) {
+        return Some(path);
     }
-    None
+
+    let message = format!("required headless test tool `{name}` was not found on PATH");
+    if std::env::var_os("WVOL_ALLOW_SKIP_HEADLESS").as_deref() == Some(OsStr::new("1")) {
+        eprintln!("skipping headless test: {message}");
+        return None;
+    }
+
+    panic!("{message}. Install it or set WVOL_ALLOW_SKIP_HEADLESS=1 to skip tests that need it");
 }
 
 /// Writes the fake `wpctl` via a child shell so the test process never holds a
@@ -165,9 +179,9 @@ struct HeadlessRiver {
 
 impl HeadlessRiver {
     fn start() -> Option<Self> {
-        let river_path = find_in_path("river")?;
-        let swm_path = find_in_path("swm")?;
-        let grim_path = find_in_path("grim")?;
+        let river_path = headless_tool("river")?;
+        headless_tool("swm")?;
+        let grim_path = headless_tool("grim")?;
 
         // Keep runtime dir short so Unix socket paths stay well below 108 bytes.
         let runtime_dir = tempfile::Builder::new()
@@ -180,9 +194,7 @@ impl HeadlessRiver {
         let river_stderr = fs::File::create(&river_stderr_path).expect("create river stderr log");
 
         let river = Command::new(&river_path)
-            .arg("-no-xwayland")
-            .arg("-c")
-            .arg(&swm_path)
+            .args(["-no-xwayland", "-c", "exec swm -config /dev/null"])
             .env("XDG_RUNTIME_DIR", &runtime_path)
             .env("XDG_CONFIG_HOME", &runtime_path)
             .env("WLR_BACKENDS", "headless")
@@ -760,7 +772,6 @@ fn cli_flags_version_and_validation() {
 #[test]
 fn headless_wayland_renders_all_states_custom_theme_and_toggles() {
     let Some(river) = HeadlessRiver::start() else {
-        eprintln!("skipping headless Wayland test: river, swm, or grim not found on PATH");
         return;
     };
 
@@ -890,7 +901,6 @@ fn headless_wayland_renders_all_states_custom_theme_and_toggles() {
 #[test]
 fn headless_wayland_pointer_scroll_keyboard_and_hidpi() {
     let Some(river) = HeadlessRiver::start() else {
-        eprintln!("skipping headless input/HiDPI test: river, swm, or grim not found on PATH");
         return;
     };
 
@@ -1059,8 +1069,7 @@ fn headless_wayland_pointer_scroll_keyboard_and_hidpi() {
 
 #[test]
 fn headless_cage_reports_missing_layer_shell_cleanly() {
-    let Some(cage_path) = find_in_path("cage") else {
-        eprintln!("skipping headless cage test: cage not found on PATH");
+    let Some(cage_path) = headless_tool("cage") else {
         return;
     };
 
@@ -1077,6 +1086,7 @@ fn headless_cage_reports_missing_layer_shell_cleanly() {
     let cage = Command::new(&cage_path)
         .args(["--", "/usr/bin/sleep", "5"])
         .env("XDG_RUNTIME_DIR", &runtime_path)
+        .env("XDG_CONFIG_HOME", &runtime_path)
         .env("WLR_BACKENDS", "headless")
         .env("WLR_LIBINPUT_NO_DEVICES", "1")
         .env("WLR_RENDERER", "pixman")
