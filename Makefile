@@ -3,51 +3,39 @@
 
 include config.mk
 
-export CGO_ENABLED = 0
-
-GEN = internal/proto/gen.go
-SRC = $(shell find cmd internal -type f -name '*.go' 2>/dev/null) ${GEN} go.mod go.sum config.mk
+.PHONY: all build run test fmt lint clean sweep install uninstall
 
 all: build
 
-build: bin/wvol
+build: sweep
+	$(CARGO) build --release --locked
 
-# A real file target, so `sudo make install` after `make` only copies and
-# doesn't rebuild as root.
-bin/wvol: ${SRC}
-	@mkdir -p bin
-	${GO} build ${GOFLAGS} -ldflags "${LDFLAGS}" -o $@ ./cmd/wvol
+run: sweep
+	$(CARGO) run -- $(ARGS)
 
-generate: ${GEN}
-
-${GEN}: internal/proto/proto.go $(wildcard protocol/*.xml)
-	${GO} generate ./internal/proto
-
-# Opens the slider in the running Wayland session, as version dev.
-run: ${GEN}
-	${GO} run ./cmd/wvol
-
-test: ${GEN}
-	${GO} test -v ./...
+test: sweep
+	$(CARGO) test --workspace --all-targets
 
 fmt:
-	${GO} fmt ./...
+	$(CARGO) fmt --all
 
-# staticcheck skips internal/proto: it is wlclgen output, not code
-# maintained here.
-lint: ${GEN}
-	${GO} vet ./...
-	${GO} tool staticcheck $$(${GO} list ./... | grep -v '/internal/proto$$')
+lint: sweep
+	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 
 clean:
-	rm -rf bin ${GEN}
+	$(CARGO) clean
 
-install: bin/wvol
-	@mkdir -p ${DESTDIR}${PREFIX}/bin
-	cp -f bin/wvol ${DESTDIR}${PREFIX}/bin
-	@chmod 755 ${DESTDIR}${PREFIX}/bin/wvol
+sweep:
+	@size=$$(du -s --block-size=1G target 2>/dev/null | cut -f1); \
+	if [ -n "$$size" ] && [ "$$size" -ge $(TARGET_MAX) ]; then \
+		echo "target/ is $${size}G, sweeping workspace builds"; \
+		$(CARGO) clean --workspace; \
+		size=$$(du -s --block-size=1G target 2>/dev/null | cut -f1); \
+		if [ -n "$$size" ] && [ "$$size" -ge $(TARGET_MAX) ]; then $(CARGO) clean; fi; \
+	fi
+
+install:
+	install -Dm755 target/release/$(APP) $(DESTDIR)$(PREFIX)/bin/$(APP)
 
 uninstall:
-	rm -f ${DESTDIR}${PREFIX}/bin/wvol
-
-.PHONY: all build generate run test fmt lint clean install uninstall
+	$(RM) $(DESTDIR)$(PREFIX)/bin/$(APP)
