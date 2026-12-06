@@ -14,6 +14,45 @@ pub struct State {
     pub muted: bool,
 }
 
+/// Incremental change queued for [`Setter`].
+///
+/// Separate optional fields let rapid updates coalesce without losing an
+/// explicit volume adjustment when a mute toggle follows immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Update {
+    pub volume: Option<i32>,
+    pub muted: Option<bool>,
+}
+
+impl Update {
+    pub const fn set_volume(value: i32) -> Self {
+        Self {
+            volume: Some(value),
+            muted: Some(false),
+        }
+    }
+
+    pub const fn set_muted(muted: bool) -> Self {
+        Self {
+            volume: None,
+            muted: Some(muted),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.volume.is_none() && self.muted.is_none()
+    }
+
+    fn merge(&mut self, next: Self) {
+        if let Some(v) = next.volume {
+            self.volume = Some(v);
+        }
+        if let Some(m) = next.muted {
+            self.muted = Some(m);
+        }
+    }
+}
+
 /// Reads the default output's state through WirePlumber's `wpctl`.
 pub fn get() -> Result<State> {
     get_with("wpctl")
@@ -65,22 +104,25 @@ pub fn parse(out: &str) -> Result<State> {
 }
 
 struct Shared {
-    pending: Option<State>,
+    pending: Update,
     closed: bool,
 }
 
-/// Cloneable handle for queueing states on a running [`Setter`].
+/// Cloneable handle for queueing updates on a running [`Setter`].
 #[derive(Clone)]
 pub struct SetterHandle {
     shared: Arc<(Mutex<Shared>, Condvar)>,
 }
 
 impl SetterHandle {
-    /// Queues `st` to be applied, replacing any not-yet-applied state.
-    pub fn set(&self, st: State) {
+    /// Queues `update` to be applied, coalescing with any not-yet-applied update.
+    pub fn apply(&self, update: Update) {
+        if update.is_empty() {
+            return;
+        }
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending = Some(st);
+        guard.pending.merge(update);
         cvar.notify_one();
     }
 }
@@ -93,7 +135,7 @@ pub struct Setter {
 }
 
 impl Setter {
-    /// Returns a handle that queues states for this setter.
+    /// Returns a handle that queues updates for this setter.
     pub fn handle(&self) -> SetterHandle {
         SetterHandle {
             shared: Arc::clone(&self.shared),
@@ -109,7 +151,7 @@ impl Setter {
     fn start_with(cmd: OsString, mut cur: State, max: i32) -> Result<Self> {
         let shared = Arc::new((
             Mutex::new(Shared {
-                pending: None,
+                pending: Update::default(),
                 closed: false,
             }),
             Condvar::new(),
@@ -123,15 +165,15 @@ impl Setter {
                     let next = {
                         let (lock, cvar) = &*worker_shared;
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.pending.is_none() && !guard.closed {
+                        while guard.pending.is_empty() && !guard.closed {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
-                        guard.pending.take()
+                        if guard.pending.is_empty() {
+                            break;
+                        }
+                        std::mem::take(&mut guard.pending)
                     };
-                    let Some(st) = next else {
-                        break;
-                    };
-                    if let Err(err) = apply_with(&cmd, max, &mut cur, st)
+                    if let Err(err) = apply_with(&cmd, max, &mut cur, next)
                         && first_err.is_none()
                     {
                         first_err = Some(err);
@@ -150,7 +192,7 @@ impl Setter {
         })
     }
 
-    /// Applies the last requested state, joins the worker thread, and returns
+    /// Applies the last requested update, joins the worker thread, and returns
     /// the first `wpctl` error if any occurred.
     pub fn close(mut self) -> Result<()> {
         self.signal_close();
@@ -180,31 +222,70 @@ impl Drop for Setter {
     }
 }
 
-/// Runs `wpctl` for fields that differ between `cur` and `st`.
+/// Runs `wpctl` for fields requested by `update`.
 ///
-/// Updating volume runs before unmuting so a muted sink never plays briefly at
-/// its previous level. When `st.muted` is true and the only difference is that
-/// the slider clamped an above-`--max` starting volume to `max`, `set-volume`
-/// is skipped so muting never rewrites the sink's volume, while coalesced
-/// volume changes followed by mute are still applied.
-fn apply_with(cmd: &OsString, max: i32, cur: &mut State, st: State) -> Result<()> {
-    let clamp_only = st.muted && st.value == cur.value.min(max);
-    if !clamp_only && st.value != cur.value {
-        let limit = format!("{:.2}", f64::from(max) / 100.0);
-        let level = format!("{:.2}", f64::from(st.value) / 100.0);
-        run_wpctl(
-            cmd,
-            &["set-volume", "-l", &limit, SINK, &level],
-            "set-volume",
-        )?;
-        cur.value = st.value;
+/// - When unmuting (or staying unmuted), `set-volume` runs before `set-mute 0`
+///   so a muted sink never plays at its old volume, and an above-`--max` sink
+///   is clamped to `max` before unmuting; a `set-volume` error aborts unmute.
+/// - When muting, any explicitly queued `set-volume` is applied and `set-mute 1`
+///   still runs even if `set-volume` fails so audio is silenced promptly.
+fn apply_with(cmd: &OsString, max: i32, cur: &mut State, update: Update) -> Result<()> {
+    let target_muted = update.muted.unwrap_or(cur.muted);
+    let target_volume = match update.volume {
+        Some(v) => Some(v),
+        None if !target_muted && cur.muted && cur.value > max => Some(max),
+        None => None,
+    };
+
+    if target_muted {
+        let mut first_err = None;
+        if let Some(v) = target_volume
+            && v != cur.value
+        {
+            match set_volume(cmd, max, v) {
+                Ok(()) => cur.value = v,
+                Err(err) => first_err = Some(err),
+            }
+        }
+        if !cur.muted {
+            match set_mute(cmd, true) {
+                Ok(()) => cur.muted = true,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    } else {
+        if let Some(v) = target_volume
+            && v != cur.value
+        {
+            set_volume(cmd, max, v)?;
+            cur.value = v;
+        }
+        if cur.muted {
+            set_mute(cmd, false)?;
+            cur.muted = false;
+        }
+        Ok(())
     }
-    if st.muted != cur.muted {
-        let mute = if st.muted { "1" } else { "0" };
-        run_wpctl(cmd, &["set-mute", SINK, mute], "set-mute")?;
-        cur.muted = st.muted;
-    }
-    Ok(())
+}
+
+fn set_volume(cmd: &OsString, max: i32, value: i32) -> Result<()> {
+    let limit = format!("{:.2}", f64::from(max) / 100.0);
+    let level = format!("{:.2}", f64::from(value) / 100.0);
+    run_wpctl(
+        cmd,
+        &["set-volume", "-l", &limit, SINK, &level],
+        "set-volume",
+    )
+}
+
+fn set_mute(cmd: &OsString, muted: bool) -> Result<()> {
+    let mute = if muted { "1" } else { "0" };
+    run_wpctl(cmd, &["set-mute", SINK, mute], "set-mute")
 }
 
 fn run_wpctl(cmd: &OsString, args: &[&str], label: &str) -> Result<()> {
@@ -336,10 +417,7 @@ mod tests {
         .unwrap();
 
         // Changing volume while muted must set volume first, then unmute.
-        setter.handle().set(State {
-            value: 35,
-            muted: false,
-        });
+        setter.handle().apply(Update::set_volume(35));
         setter.close().unwrap();
 
         let calls = fs::read_to_string(&log_path).unwrap();
@@ -375,7 +453,7 @@ mod tests {
         let log_path = dir.path().join("calls.log");
         let fake_wpctl = dir.path().join("wpctl");
 
-        // Sleep briefly on each invocation so queued states coalesce to the final one.
+        // Sleep briefly on each invocation so queued updates coalesce to the final one.
         let script = format!(
             "#!/bin/sh\necho \"$*\" >> {:?}\nsleep 0.04\n",
             log_path.as_os_str()
@@ -383,7 +461,7 @@ mod tests {
         write_script(&fake_wpctl, &script);
 
         let setter = Setter::start_with(
-            fake_wpctl.clone().into_os_string(),
+            fake_wpctl.into_os_string(),
             State {
                 value: 50,
                 muted: false,
@@ -393,10 +471,7 @@ mod tests {
         .unwrap();
         let h = setter.handle();
         for v in 51..=70 {
-            h.set(State {
-                value: v,
-                muted: false,
-            });
+            h.apply(Update::set_volume(v));
         }
         setter.close().unwrap();
 
@@ -425,10 +500,7 @@ mod tests {
             150,
         )
         .unwrap();
-        failing.handle().set(State {
-            value: 60,
-            muted: false,
-        });
+        failing.handle().apply(Update::set_volume(60));
         let err = failing.close().unwrap_err();
         assert!(
             err.to_string().contains("boom"),
@@ -437,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn setter_above_max_skips_volume_on_mute_but_clamps_before_unmute() {
+    fn setter_above_max_skips_volume_on_pure_mute_but_clamps_on_explicit_or_unmute() {
         let dir = tempdir().unwrap();
         let log_path = dir.path().join("above-max.log");
         let fake_wpctl = dir.path().join("wpctl");
@@ -445,7 +517,7 @@ mod tests {
         let script = format!("#!/bin/sh\necho \"$*\" >> {:?}\n", log_path.as_os_str());
         write_script(&fake_wpctl, &script);
 
-        // Sink started unmuted at 200% with --max 150: muting must NOT rewrite volume.
+        // Sink started unmuted at 200% with --max 150: pure mute must NOT rewrite volume.
         let setter = Setter::start_with(
             fake_wpctl.clone().into_os_string(),
             State {
@@ -455,10 +527,7 @@ mod tests {
             150,
         )
         .unwrap();
-        setter.handle().set(State {
-            value: 150,
-            muted: true,
-        });
+        setter.handle().apply(Update::set_muted(true));
         setter.close().unwrap();
 
         let calls = fs::read_to_string(&log_path).unwrap();
@@ -467,41 +536,81 @@ mod tests {
             vec!["set-mute @DEFAULT_AUDIO_SINK@ 1"]
         );
 
-        // Sink started muted at 200% with --max 150: selecting 150% / unmuting MUST
-        // write set-volume 1.50 before set-mute 0 so it never unmutes at 200%.
+        // Sink started muted at 200% with --max 150: unmuting via pure toggle or
+        // selecting 150% MUST write set-volume 1.50 before set-mute 0.
+        for (name, update) in [
+            ("pure unmute", Update::set_muted(false)),
+            ("select max", Update::set_volume(150)),
+        ] {
+            fs::write(&log_path, "").unwrap();
+            let setter = Setter::start_with(
+                fake_wpctl.clone().into_os_string(),
+                State {
+                    value: 200,
+                    muted: true,
+                },
+                150,
+            )
+            .unwrap();
+            setter.handle().apply(update);
+            setter.close().unwrap();
+
+            let calls = fs::read_to_string(&log_path).unwrap();
+            assert_eq!(
+                calls.lines().collect::<Vec<_>>(),
+                vec![
+                    "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 1.50",
+                    "set-mute @DEFAULT_AUDIO_SINK@ 0",
+                ],
+                "{name}"
+            );
+        }
+
+        // Sink started at 200% with --max 150: explicitly moving down, back to 150%,
+        // and muting (even when coalesced) preserves the explicit 150% write.
+        let slow_wpctl = dir.path().join("wpctl-slow");
+        let slow_script = format!(
+            "#!/bin/sh\necho \"$*\" >> {:?}\nsleep 0.04\n",
+            log_path.as_os_str()
+        );
+        write_script(&slow_wpctl, &slow_script);
         fs::write(&log_path, "").unwrap();
+
         let setter = Setter::start_with(
-            fake_wpctl.into_os_string(),
+            slow_wpctl.into_os_string(),
             State {
                 value: 200,
-                muted: true,
+                muted: false,
             },
             150,
         )
         .unwrap();
-        setter.handle().set(State {
-            value: 150,
-            muted: false,
-        });
+        let h = setter.handle();
+        h.apply(Update::set_volume(140));
+        thread::sleep(Duration::from_millis(10));
+        h.apply(Update::set_volume(150));
+        h.apply(Update::set_muted(true));
         setter.close().unwrap();
 
         let calls = fs::read_to_string(&log_path).unwrap();
-        assert_eq!(
-            calls.lines().collect::<Vec<_>>(),
-            vec![
-                "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 1.50",
-                "set-mute @DEFAULT_AUDIO_SINK@ 0",
-            ]
-        );
+        let lines: Vec<&str> = calls.lines().collect();
+        let vol150 = lines
+            .iter()
+            .position(|&l| l == "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 1.50")
+            .expect("explicit 1.50 adjustment must not be dropped");
+        let mute1 = lines
+            .iter()
+            .position(|&l| l == "set-mute @DEFAULT_AUDIO_SINK@ 1")
+            .expect("mute must be applied");
+        assert!(vol150 < mute1, "expected 1.50 before mute; log:\n{calls}");
     }
 
     #[test]
-    fn setter_applies_volume_when_coalesced_with_mute() {
+    fn setter_applies_volume_when_coalesced_with_mute_and_mutes_even_if_volume_fails() {
         let dir = tempdir().unwrap();
         let log_path = dir.path().join("coalesce-mute.log");
         let fake_wpctl = dir.path().join("wpctl");
 
-        // Sleep briefly so subsequent set-volume + mute coalesce while the first call runs.
         let script = format!(
             "#!/bin/sh\necho \"$*\" >> {:?}\nsleep 0.04\n",
             log_path.as_os_str()
@@ -518,20 +627,10 @@ mod tests {
         )
         .unwrap();
         let h = setter.handle();
-        h.set(State {
-            value: 60,
-            muted: false,
-        });
+        h.apply(Update::set_volume(60));
         thread::sleep(Duration::from_millis(10));
-        // Coalesce a volume change to 80% immediately followed by mute.
-        h.set(State {
-            value: 80,
-            muted: false,
-        });
-        h.set(State {
-            value: 80,
-            muted: true,
-        });
+        h.apply(Update::set_volume(80));
+        h.apply(Update::set_muted(true));
         setter.close().unwrap();
 
         let calls = fs::read_to_string(&log_path).unwrap();
@@ -545,5 +644,43 @@ mod tests {
             .position(|&l| l == "set-mute @DEFAULT_AUDIO_SINK@ 1")
             .expect("mute must be applied");
         assert!(vol80 < mute1, "expected 0.80 before mute; log:\n{calls}");
+
+        // If set-volume fails during a coalesced volume+mute update, set-mute 1
+        // must still run so audio is silenced while the error is still reported.
+        let partial_fail = dir.path().join("wpctl-vol-fail");
+        let fail_log = dir.path().join("vol-fail.log");
+        let fail_script = format!(
+            "#!/bin/sh\necho \"$*\" >> {:?}\nif [ \"$1\" = \"set-volume\" ]; then\n  echo 'vol failed' >&2\n  exit 1\nfi\n",
+            fail_log.as_os_str()
+        );
+        write_script(&partial_fail, &fail_script);
+
+        let mut cur = State {
+            value: 50,
+            muted: false,
+        };
+        let err = apply_with(
+            &partial_fail.into_os_string(),
+            150,
+            &mut cur,
+            Update {
+                volume: Some(80),
+                muted: Some(true),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("vol failed"),
+            "unexpected: {err:#}"
+        );
+        assert!(cur.muted, "sink should be muted despite set-volume error");
+        let recorded = fs::read_to_string(&fail_log).unwrap();
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            vec![
+                "set-volume -l 1.50 @DEFAULT_AUDIO_SINK@ 0.80",
+                "set-mute @DEFAULT_AUDIO_SINK@ 1",
+            ]
+        );
     }
 }

@@ -96,7 +96,7 @@ fn run_inner(cli: Cli, signals_guard: &mut Option<Signals>) -> Result<()> {
                 muted: cur.muted,
             },
             colors,
-            on_change: move |st| setter_handle.set(st),
+            on_change: move |update| setter_handle.apply(update),
         },
         signals,
     );

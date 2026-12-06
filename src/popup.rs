@@ -50,7 +50,7 @@ pub struct Options<F> {
 /// while flushing pending audio changes.
 pub fn run<F>(options: Options<F>, signals: Signals) -> (Result<()>, Signals)
 where
-    F: FnMut(volume::State) + 'static,
+    F: FnMut(volume::Update) + 'static,
 {
     let mut signals = Some(signals);
     let res = run_inner(options, &mut signals);
@@ -62,7 +62,7 @@ where
 
 fn run_inner<F>(options: Options<F>, signals_slot: &mut Option<Signals>) -> Result<()>
 where
-    F: FnMut(volume::State) + 'static,
+    F: FnMut(volume::Update) + 'static,
 {
     let conn = Connection::connect_to_env().context("connect to the compositor")?;
     let (globals, event_queue) =
@@ -183,7 +183,7 @@ where
 /// Side effects produced by a [`Controller`] event.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Outcome {
-    model_changed: bool,
+    update: Option<volume::Update>,
     needs_draw: bool,
     buffers_invalidated: bool,
 }
@@ -299,7 +299,7 @@ impl Controller {
                 .set(self.layout.value_at(self.py, self.model.max))
         {
             Outcome {
-                model_changed: true,
+                update: Some(volume::Update::set_volume(self.model.value)),
                 needs_draw: true,
                 ..Default::default()
             }
@@ -317,7 +317,7 @@ impl Controller {
         if self.layout.on_label(self.px, self.py) {
             self.model.toggle_mute();
             Outcome {
-                model_changed: true,
+                update: Some(volume::Update::set_muted(self.model.muted)),
                 needs_draw: true,
                 ..Default::default()
             }
@@ -328,7 +328,7 @@ impl Controller {
                 .set(self.layout.value_at(self.py, self.model.max))
             {
                 Outcome {
-                    model_changed: true,
+                    update: Some(volume::Update::set_volume(self.model.value)),
                     needs_draw: true,
                     ..Default::default()
                 }
@@ -356,7 +356,7 @@ impl Controller {
         let steps = self.scroll.push(vertical);
         if steps != 0 && self.model.nudge(steps) {
             Outcome {
-                model_changed: true,
+                update: Some(volume::Update::set_volume(self.model.value)),
                 needs_draw: true,
                 ..Default::default()
             }
@@ -377,7 +377,7 @@ impl Controller {
             KeyAction::VolumeUp => {
                 if self.model.nudge(1) {
                     Outcome {
-                        model_changed: true,
+                        update: Some(volume::Update::set_volume(self.model.value)),
                         needs_draw: true,
                         ..Default::default()
                     }
@@ -388,7 +388,7 @@ impl Controller {
             KeyAction::VolumeDown => {
                 if self.model.nudge(-1) {
                     Outcome {
-                        model_changed: true,
+                        update: Some(volume::Update::set_volume(self.model.value)),
                         needs_draw: true,
                         ..Default::default()
                     }
@@ -399,7 +399,7 @@ impl Controller {
             KeyAction::ToggleMute => {
                 self.model.toggle_mute();
                 Outcome {
-                    model_changed: true,
+                    update: Some(volume::Update::set_muted(self.model.muted)),
                     needs_draw: true,
                     ..Default::default()
                 }
@@ -446,7 +446,7 @@ struct PopupState {
     ctrl: Controller,
     colors: Colors,
     font: LabelFont,
-    on_change: Box<dyn FnMut(volume::State)>,
+    on_change: Box<dyn FnMut(volume::Update)>,
 
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_seat: Option<wl_seat::WlSeat>,
@@ -468,11 +468,8 @@ impl PopupState {
         if outcome.buffers_invalidated {
             self.resize_buffers();
         }
-        if outcome.model_changed {
-            (self.on_change)(volume::State {
-                value: self.ctrl.model.value,
-                muted: self.ctrl.model.muted,
-            });
+        if let Some(update) = outcome.update {
+            (self.on_change)(update);
         }
         if outcome.needs_draw {
             self.dirty = true;
@@ -1098,35 +1095,43 @@ mod tests {
 
         // Click label toggles mute on and off.
         let mute_out = c.pointer_press(mid_x, c.layout.label.min_y + 1, BTN_LEFT);
-        assert!(mute_out.model_changed && mute_out.needs_draw);
+        assert_eq!(mute_out.update, Some(volume::Update::set_muted(true)));
+        assert!(mute_out.needs_draw);
         assert!(c.model.muted);
 
         // Fractional negative scroll-up (-0.25 x 60) unmutes and increases by 1 step.
         for _ in 0..59 {
             assert!(
-                !c.pointer_axis(AxisScroll {
+                c.pointer_axis(AxisScroll {
                     absolute: -0.25,
                     ..Default::default()
                 })
-                .model_changed
+                .update
+                .is_none()
             );
         }
         let scrolled = c.pointer_axis(AxisScroll {
             absolute: -0.25,
             ..Default::default()
         });
-        assert!(scrolled.model_changed);
+        assert_eq!(scrolled.update, Some(volume::Update::set_volume(55)));
         assert!(!c.model.muted);
         assert_eq!(c.model.value, 55);
 
         // Press on track starts drag; dragging near 100 snaps to 100; dragging top hits 150.
         let y_98 = c.layout.y_for(98, 150);
-        assert!(c.pointer_press(mid_x, y_98, BTN_LEFT).model_changed);
+        assert_eq!(
+            c.pointer_press(mid_x, y_98, BTN_LEFT).update,
+            Some(volume::Update::set_volume(100))
+        );
         assert!(c.dragging);
         assert_eq!(c.model.value, 100);
 
         let y_130 = c.layout.y_for(130, 150);
-        assert!(c.pointer_motion(mid_x, y_130).model_changed);
+        assert_eq!(
+            c.pointer_motion(mid_x, y_130).update,
+            Some(volume::Update::set_volume(130))
+        );
         assert_eq!(c.model.value, 130);
 
         // Releasing right button does not cancel a left-button drag.
@@ -1135,12 +1140,13 @@ mod tests {
         c.pointer_release(BTN_LEFT);
         assert!(!c.dragging);
         assert!(
-            !c.pointer_motion(mid_x, c.layout.y_for(20, 150))
-                .model_changed
+            c.pointer_motion(mid_x, c.layout.y_for(20, 150))
+                .update
+                .is_none()
         );
 
         // Leave clears any active drag cleanly.
-        assert!(c.pointer_press(mid_x, y_98, BTN_LEFT).model_changed);
+        assert!(c.pointer_press(mid_x, y_98, BTN_LEFT).update.is_some());
         assert!(c.dragging);
         c.pointer_leave();
         assert!(!c.dragging);
@@ -1173,13 +1179,22 @@ mod tests {
     #[test]
     fn controller_keyboard_actions() {
         let mut c = Controller::new(test_model());
-        assert!(c.key(Keysym::Up, false).model_changed);
+        assert_eq!(
+            c.key(Keysym::Up, false).update,
+            Some(volume::Update::set_volume(55))
+        );
         assert_eq!(c.model.value, 55);
-        assert!(c.key(Keysym::j, true).model_changed);
+        assert_eq!(
+            c.key(Keysym::j, true).update,
+            Some(volume::Update::set_volume(50))
+        );
         assert_eq!(c.model.value, 50);
-        assert!(c.key(Keysym::m, false).model_changed);
+        assert_eq!(
+            c.key(Keysym::m, false).update,
+            Some(volume::Update::set_muted(true))
+        );
         assert!(c.model.muted);
-        assert!(!c.key(Keysym::m, true).model_changed);
+        assert!(c.key(Keysym::m, true).update.is_none());
         assert!(c.model.muted);
         c.key(Keysym::q, false);
         assert!(c.exit);
