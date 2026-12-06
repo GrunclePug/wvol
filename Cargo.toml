@@ -1,6 +1,6 @@
 [package]
 name = "wvol"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 description = "A volume slider that drops down where you click, for Wayland bars"
@@ -11,7 +11,9 @@ repository = "https://github.com/grunclepug/wvol"
 unsafe_code = "forbid"
 
 [lints.clippy]
-all = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "warn"
 
 [dependencies]
 ab_glyph = { version = "0.2.32", default-features = false, features = ["std"] }

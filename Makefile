@@ -3,7 +3,7 @@
 
 include config.mk
 
-.PHONY: all build run test fmt lint clean sweep install uninstall
+.PHONY: all build run test fmt fmt-check lint ci clean sweep install uninstall
 
 all: build
 
@@ -14,13 +14,18 @@ run: sweep
 	$(CARGO) run -- $(ARGS)
 
 test: sweep
-	$(CARGO) test --workspace --all-targets
+	$(CARGO) test --workspace --all-targets --locked
 
 fmt:
 	$(CARGO) fmt --all
 
+fmt-check:
+	$(CARGO) fmt --all --check
+
 lint: sweep
 	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
+
+ci: fmt-check lint test
 
 clean:
 	$(CARGO) clean
